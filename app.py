@@ -1,21 +1,21 @@
 
 import math
-from datetime import date, timedelta
+from datetime import datetime, timedelta, timezone
 
 import pandas as pd
 import requests
 import streamlit as st
 
 st.set_page_config(
-    page_title="Football Prediction Bot 4.1",
+    page_title="Football Prediction Bot 5.0",
     page_icon="⚽",
     layout="wide"
 )
 
-st.title("⚽ Football Prediction Bot 4.1")
+st.title("⚽ Football Prediction Bot 5.0")
 st.caption(
-    "Team ratings • Recent form • "
-    "Daily predictions • Holdout testing"
+    "Verified upcoming fixtures • Elo + recent form • "
+    "Goal markets • Chronological testing"
 )
 
 BASE = "https://api.football-data.org/v4"
@@ -23,34 +23,34 @@ BASE = "https://api.football-data.org/v4"
 try:
     TOKEN = st.secrets["FOOTBALL_DATA_API_KEY"]
 except KeyError:
-    st.error("Configure your API token in Secrets.")
+    st.error("Add FOOTBALL_DATA_API_KEY in Streamlit app Secrets.")
     st.stop()
 
 
-@st.cache_data(ttl=1800)
+@st.cache_data(ttl=1800, show_spinner=False)
 def api(path, params=None):
-    r = requests.get(
+    response = requests.get(
         BASE + path,
         headers={"X-Auth-Token": TOKEN},
         params=params,
         timeout=30
     )
-    r.raise_for_status()
-    return r.json()
+    response.raise_for_status()
+    return response.json()
 
 
 def valid(m):
-    s = m.get("score", {}).get("fullTime") or {}
+    score = (m.get("score") or {}).get("fullTime") or {}
     return (
         m.get("status") == "FINISHED"
         and m.get("homeTeam", {}).get("id") is not None
         and m.get("awayTeam", {}).get("id") is not None
-        and s.get("home") is not None
-        and s.get("away") is not None
+        and score.get("home") is not None
+        and score.get("away") is not None
     )
 
 
-def result(m):
+def outcome(m):
     s = m["score"]["fullTime"]
     if s["home"] > s["away"]:
         return "Home"
@@ -59,48 +59,25 @@ def result(m):
     return "Draw"
 
 
-def poisson(k, lam):
-    return math.exp(-lam) * lam**k / math.factorial(k)
+def weighted(values, default, prior=5):
+    if not values:
+        return default
 
+    weights = [
+        0.88 ** (len(values) - i - 1)
+        for i in range(len(values))
+    ]
 
-def probabilities(hx, ax):
-    p = {
-        "Home": 0.0,
-        "Draw": 0.0,
-        "Away": 0.0,
-        "Over 2.5": 0.0,
-        "BTTS": 0.0
-    }
-    scores = []
-
-    for h in range(16):
-        for a in range(16):
-            prob = poisson(h, hx) * poisson(a, ax)
-            scores.append((prob, h, a))
-
-            if h > a:
-                p["Home"] += prob
-            elif h < a:
-                p["Away"] += prob
-            else:
-                p["Draw"] += prob
-
-            if h + a >= 3:
-                p["Over 2.5"] += prob
-            if h > 0 and a > 0:
-                p["BTTS"] += prob
-
-    total = sum(x[0] for x in scores)
     return (
-        {k: v / total for k, v in p.items()},
-        sorted(scores, reverse=True)[:3]
-    )
+        sum(x * w for x, w in zip(values, weights))
+        + prior * default
+    ) / (sum(weights) + prior)
 
 
-def elo_ratings(history):
+def elo(history):
     ratings = {}
 
-    for m in sorted(history, key=lambda x: x["utcDate"]):
+    for m in history:
         h = m["homeTeam"]["id"]
         a = m["awayTeam"]["id"]
 
@@ -112,49 +89,43 @@ def elo_ratings(history):
         )
 
         actual = (
-            1.0 if result(m) == "Home"
-            else 0.5 if result(m) == "Draw"
+            1.0 if outcome(m) == "Home"
+            else 0.5 if outcome(m) == "Draw"
             else 0.0
         )
 
-        change = 20 * (actual - expected)
+        delta = 20 * (actual - expected)
 
-        ratings[h] = rh + change
-        ratings[a] = ra - change
+        ratings[h] = rh + delta
+        ratings[a] = ra - delta
 
     return ratings
 
 
-def weighted_average(values, default):
-    if not values:
-        return default
-
-    weights = [
-        0.88 ** (len(values) - i - 1)
-        for i in range(len(values))
-    ]
-
-    return (
-        sum(v * w for v, w in zip(values, weights))
-        + 5 * default
-    ) / (sum(weights) + 5)
-
-
 def estimate(history, home_id, away_id):
+    history = sorted(
+        [m for m in history if valid(m)],
+        key=lambda m: m["utcDate"]
+    )
+
     if len(history) < 30:
         return None
 
-    hg = [
-        m["score"]["fullTime"]["home"]
-        for m in history
-    ]
-    ag = [
-        m["score"]["fullTime"]["away"]
-        for m in history
-    ]
+    league_home = max(
+        0.2,
+        sum(
+            m["score"]["fullTime"]["home"]
+            for m in history
+        ) / len(history)
+    )
 
-    league_home = max(0.2, sum(hg) / len(hg))
-    league_away = max(0.2, sum(ag) / len(ag))
+    league_away = max(
+        0.2,
+        sum(
+            m["score"]["fullTime"]["away"]
+            for m in history
+        ) / len(history)
+    )
 
     home_games = [
         m for m in history
@@ -166,59 +137,122 @@ def estimate(history, home_id, away_id):
         if m["awayTeam"]["id"] == away_id
     ][-12:]
 
-    nh = len(home_games)
-    na = len(away_games)
-
-    if min(nh, na) < 3:
+    if min(len(home_games), len(away_games)) < 3:
         return None
 
-    hf = weighted_average(
-        [m["score"]["fullTime"]["home"]
-         for m in home_games],
+    hf = weighted(
+        [
+            m["score"]["fullTime"]["home"]
+            for m in home_games
+        ],
         league_home
     )
 
-    hc = weighted_average(
-        [m["score"]["fullTime"]["away"]
-         for m in home_games],
+    hc = weighted(
+        [
+            m["score"]["fullTime"]["away"]
+            for m in home_games
+        ],
         league_away
     )
 
-    af = weighted_average(
-        [m["score"]["fullTime"]["away"]
-         for m in away_games],
+    af = weighted(
+        [
+            m["score"]["fullTime"]["away"]
+            for m in away_games
+        ],
         league_away
     )
 
-    ac = weighted_average(
-        [m["score"]["fullTime"]["home"]
-         for m in away_games],
+    ac = weighted(
+        [
+            m["score"]["fullTime"]["home"]
+            for m in away_games
+        ],
         league_home
     )
 
-    hx = hf * ac / league_home
-    ax = af * hc / league_away
+    ratings = elo(history)
 
-    ratings = elo_ratings(history)
-
-    difference = (
+    diff = (
         ratings.get(home_id, 1500)
         - ratings.get(away_id, 1500)
     )
 
-    # Moderate opponent-strength adjustment.
     factor = math.exp(
-        max(-0.5, min(0.5, difference / 1200))
+        max(-0.5, min(0.5, diff / 1200))
     )
 
-    hx *= factor
-    ax /= factor
+    hx = max(
+        0.15,
+        min(4.5, hf * ac / league_home * factor)
+    )
+
+    ax = max(
+        0.15,
+        min(4.5, af * hc / league_away / factor)
+    )
+
+    return hx, ax, len(home_games), len(away_games)
+
+
+def probabilities(hx, ax):
+    markets = {
+        "Home": 0.0,
+        "Draw": 0.0,
+        "Away": 0.0,
+        "Over 1.5": 0.0,
+        "Over 2.5": 0.0,
+        "Over 3.5": 0.0,
+        "BTTS": 0.0
+    }
+
+    scores = []
+
+    for h in range(18):
+        ph = (
+            math.exp(-hx)
+            * hx ** h
+            / math.factorial(h)
+        )
+
+        for a in range(18):
+            pa = (
+                math.exp(-ax)
+                * ax ** a
+                / math.factorial(a)
+            )
+
+            p = ph * pa
+            scores.append((p, h, a))
+
+            if h > a:
+                markets["Home"] += p
+            elif a > h:
+                markets["Away"] += p
+            else:
+                markets["Draw"] += p
+
+            for threshold in (1.5, 2.5, 3.5):
+                if h + a > threshold:
+                    markets[f"Over {threshold}"] += p
+
+            if h and a:
+                markets["BTTS"] += p
+
+    total = sum(p for p, _, _ in scores)
 
     return (
-        max(0.15, min(4.5, hx)),
-        max(0.15, min(4.5, ax)),
-        nh,
-        na
+        {
+            k: v / total
+            for k, v in markets.items()
+        },
+        [
+            (p / total, h, a)
+            for p, h, a in sorted(
+                scores, reverse=True
+            )[:3]
+        ]
     )
 
 
@@ -229,34 +263,40 @@ def brier(p, actual):
     )
 
 
-def historical_test(matches):
+def backtest(matches):
     ordered = sorted(
         [m for m in matches if valid(m)],
-        key=lambda x: x["utcDate"]
+        key=lambda m: m["utcDate"]
     )
 
-    # Last 25% of dates are reserved for evaluation.
     if len(ordered) < 60:
         return pd.DataFrame()
 
-    dates = sorted(set(m["utcDate"] for m in ordered))
-    cutoff = dates[int(len(dates) * 0.75)]
+    unique_dates = sorted({
+        m["utcDate"][:10]
+        for m in ordered
+    })
+
+    cutoff = unique_dates[
+        int(len(unique_dates) * 0.75)
+    ]
 
     rows = []
 
     for m in ordered:
-        if m["utcDate"] < cutoff:
+        if m["utcDate"][:10] < cutoff:
             continue
 
-        history = [
+        prior = [
             x for x in ordered
             if x["utcDate"] < m["utcDate"]
         ]
 
-        h = m["homeTeam"]["id"]
-        a = m["awayTeam"]["id"]
-
-        est = estimate(history, h, a)
+        est = estimate(
+            prior,
+            m["homeTeam"]["id"],
+            m["awayTeam"]["id"]
+        )
 
         if est is None:
             continue
@@ -269,20 +309,21 @@ def historical_test(matches):
             "Away": 1
         }
 
-        for old in history:
-            counts[result(old)] += 1
+        for old in prior:
+            counts[outcome(old)] += 1
 
-        total = sum(counts.values())
         baseline = {
-            k: v / total
+            k: v / sum(counts.values())
             for k, v in counts.items()
         }
 
-        actual = result(m)
+        actual = outcome(m)
+
         pick = max(
             ("Home", "Draw", "Away"),
             key=lambda k: p[k]
         )
+
         base_pick = max(
             ("Home", "Draw", "Away"),
             key=lambda k: baseline[k]
@@ -291,9 +332,8 @@ def historical_test(matches):
         rows.append({
             "Date": m["utcDate"][:10],
             "Fixture": (
-                m["homeTeam"]["name"]
-                + " vs "
-                + m["awayTeam"]["name"]
+                f'{m["homeTeam"]["name"]} vs '
+                f'{m["awayTeam"]["name"]}'
             ),
             "Actual": actual,
             "Model Pick": pick,
@@ -317,31 +357,34 @@ try:
     ).get("competitions", [])
 
     options = {
-        f"{c['name']} ({c['code']})": c["code"]
+        f'{c["name"]} ({c["code"]})': c["code"]
         for c in competitions
         if c.get("code")
     }
 
     if not options:
-        st.warning("No accessible competitions.")
+        st.warning(
+            "No competitions accessible with this API key."
+        )
         st.stop()
 
     labels = list(options)
+
     default = next(
         (
-            i for i, x in enumerate(labels)
-            if options[x] == "PL"
+            i for i, name in enumerate(labels)
+            if options[name] == "PL"
         ),
         0
     )
 
-    league = st.selectbox(
+    selected = st.selectbox(
         "Select Football League",
         labels,
         index=default
     )
 
-    code = options[league]
+    code = options[selected]
 
     tab1, tab2 = st.tabs([
         "⚽ Daily Predictions",
@@ -357,14 +400,14 @@ try:
             "Matches to analyze", 1, 10, 3
         )
 
-        today = date.today()
+        now = datetime.now(timezone.utc)
 
         fixtures = api(
             f"/competitions/{code}/matches",
             {
-                "dateFrom": today.isoformat(),
+                "dateFrom": now.date().isoformat(),
                 "dateTo": (
-                    today + timedelta(days=days)
+                    now.date() + timedelta(days=days)
                 ).isoformat()
             }
         ).get("matches", [])
@@ -375,34 +418,60 @@ try:
                 if m.get("status") in (
                     "SCHEDULED", "TIMED"
                 )
-                and m.get("homeTeam", {}).get("id")
-                and m.get("awayTeam", {}).get("id")
+                and m.get(
+                    "homeTeam", {}
+                ).get("id") is not None
+                and m.get(
+                    "awayTeam", {}
+                ).get("id") is not None
+                and datetime.fromisoformat(
+                    m["utcDate"].replace(
+                        "Z", "+00:00"
+                    )
+                ) > now
             ],
-            key=lambda x: x["utcDate"]
+            key=lambda m: m["utcDate"]
         )
 
         st.write(
             f"**{len(upcoming)} upcoming fixtures found**"
         )
 
+        if not upcoming:
+            st.info(
+                "No verified upcoming fixtures "
+                "in the selected date range."
+            )
+
         if st.button(
             "Generate Predictions",
-            type="primary"
+            type="primary",
+            disabled=not upcoming
         ):
-            history = api(
-                f"/competitions/{code}/matches",
-                {"status": "FINISHED"}
-            ).get("matches", [])
-
             history = [
-                m for m in history if valid(m)
+                m for m in api(
+                    f"/competitions/{code}/matches",
+                    {"status": "FINISHED"}
+                ).get("matches", [])
+                if valid(m)
             ]
 
             for m in upcoming[:limit]:
                 st.subheader(
-                    m["homeTeam"]["name"]
-                    + " vs "
-                    + m["awayTeam"]["name"]
+                    f'{m["homeTeam"]["name"]} vs '
+                    f'{m["awayTeam"]["name"]}'
+                )
+
+                kickoff = datetime.fromisoformat(
+                    m["utcDate"].replace(
+                        "Z", "+00:00"
+                    )
+                )
+
+                st.caption(
+                    f'Kickoff: '
+                    f'{kickoff.strftime("%d %b %Y, %H:%M UTC")}'
+                    f' • {m.get("competition", {}).get("name", selected)}'
                 )
 
                 prior = [
@@ -418,7 +487,8 @@ try:
 
                 if est is None:
                     st.warning(
-                        "Insufficient historical data."
+                        "Insufficient historical data; "
+                        "no prediction generated."
                     )
                     continue
 
@@ -429,58 +499,79 @@ try:
                 c1, c2, c3 = st.columns(3)
 
                 c1.metric(
-                    "Home Win", f"{p['Home']:.1%}"
-                )
-                c2.metric(
-                    "Draw", f"{p['Draw']:.1%}"
-                )
-                c3.metric(
-                    "Away Win", f"{p['Away']:.1%}"
+                    "Home Win",
+                    f'{p["Home"]:.1%}'
                 )
 
+                c2.metric(
+                    "Draw",
+                    f'{p["Draw"]:.1%}'
+                )
+
+                c3.metric(
+                    "Away Win",
+                    f'{p["Away"]:.1%}'
+                )
+
+                pick = max(
+                    ("Home", "Draw", "Away"),
+                    key=lambda k: p[k]
+                )
+
+                st.write(
+                    f'**Most likely 1X2 outcome:** '
+                    f'{pick} ({p[pick]:.1%})'
+                )
+
+                if p[pick] < 0.5:
+                    st.warning(
+                        "Low separation between outcomes. "
+                        "This is not a high-confidence pick."
+                    )
+
                 st.write("**Double Chance**")
+
                 st.write(
-                    f"1X: {p['Home']+p['Draw']:.1%}"
-                )
-                st.write(
-                    f"X2: {p['Away']+p['Draw']:.1%}"
-                )
-                st.write(
-                    f"12: {p['Home']+p['Away']:.1%}"
+                    f'1X: {p["Home"] + p["Draw"]:.1%}'
+                    f' | X2: {p["Away"] + p["Draw"]:.1%}'
+                    f' | 12: {p["Home"] + p["Away"]:.1%}'
                 )
 
                 st.write("**Goals Markets**")
+
+                for threshold in (1.5, 2.5, 3.5):
+                    over = p[f"Over {threshold}"]
+
+                    st.write(
+                        f'Over {threshold}: {over:.1%}'
+                        f' | Under {threshold}: {1-over:.1%}'
+                    )
+
                 st.write(
-                    f"Over 2.5: {p['Over 2.5']:.1%}"
-                )
-                st.write(
-                    f"Under 2.5: "
-                    f"{1-p['Over 2.5']:.1%}"
-                )
-                st.write(
-                    f"BTTS: {p['BTTS']:.1%}"
+                    f'BTTS Yes: {p["BTTS"]:.1%}'
+                    f' | BTTS No: {1-p["BTTS"]:.1%}'
                 )
 
-                st.write("**Likely Scores**")
+                st.write(
+                    "**Three most likely scores**"
+                )
 
                 for prob, h, a in scores:
                     st.write(
-                        f"{h}-{a}: {prob:.1%}"
+                        f'{h}-{a}: {prob:.1%}'
                     )
 
                 st.caption(
-                    f"Estimated goals: "
-                    f"{est[0]:.2f} - {est[1]:.2f}"
-                )
-
-                st.caption(
-                    f"Historical samples: "
-                    f"{est[2]} home, {est[3]} away"
+                    f'Expected goals: '
+                    f'{est[0]:.2f} – {est[1]:.2f}'
+                    f' | Samples: {est[2]} home, '
+                    f'{est[3]} away'
                 )
 
                 if min(est[2], est[3]) < 6:
                     st.warning(
-                        "Limited historical sample."
+                        "Limited team sample; "
+                        "interpret probabilities cautiously."
                     )
 
                 st.divider()
@@ -491,9 +582,9 @@ try:
         )
 
         st.write(
-            "Evaluates predictions on the later "
-            "25% of available match dates, using "
-            "only earlier results for each prediction."
+            "Tests later 25% of match dates "
+            "using only results available "
+            "before each kickoff."
         )
 
         if st.button("Run Accuracy Test"):
@@ -502,40 +593,41 @@ try:
                 {"status": "FINISHED"}
             ).get("matches", [])
 
-            df = historical_test(matches)
+            df = backtest(matches)
 
             if df.empty:
                 st.warning(
                     "Insufficient historical data "
-                    "for this evaluation."
+                    "for evaluation."
                 )
             else:
                 st.metric(
-                    "Matches Tested", len(df)
+                    "Matches Tested",
+                    len(df)
                 )
 
                 c1, c2 = st.columns(2)
 
                 c1.metric(
                     "Model Accuracy",
-                    f"{df['Model Correct'].mean():.1%}"
+                    f'{df["Model Correct"].mean():.1%}'
                 )
 
                 c2.metric(
                     "Baseline Accuracy",
-                    f"{df['Baseline Correct'].mean():.1%}"
+                    f'{df["Baseline Correct"].mean():.1%}'
                 )
 
                 c3, c4 = st.columns(2)
 
                 c3.metric(
                     "Model Brier",
-                    f"{df['Model Brier'].mean():.3f}"
+                    f'{df["Model Brier"].mean():.3f}'
                 )
 
                 c4.metric(
                     "Baseline Brier",
-                    f"{df['Baseline Brier'].mean():.3f}"
+                    f'{df["Baseline Brier"].mean():.3f}'
                 )
 
                 st.dataframe(
@@ -546,27 +638,32 @@ try:
                 st.download_button(
                     "Download Test Results",
                     df.to_csv(index=False),
-                    file_name="version41_results.csv",
+                    file_name="version50_results.csv",
                     mime="text/csv"
                 )
 
                 st.info(
-                    "Exploratory chronological test. "
-                    "Parameters are fixed, not trained "
-                    "on a separate training set. "
-                    "Future-season validation is needed."
+                    "Exploratory test. Limited free-tier "
+                    "history may restrict sample size. "
+                    "No accuracy guarantee."
                 )
 
 except requests.HTTPError as e:
+    status = (
+        e.response.status_code
+        if e.response is not None
+        else "unknown"
+    )
+
     st.error(
-        f"Football API error: "
-        f"HTTP {e.response.status_code}"
+        f"Football API HTTP {status}. "
+        "Check subscription coverage or rate limits."
     )
 
 except requests.RequestException as e:
     st.error(f"Connection error: {e}")
 
 st.caption(
-    "Version 4.1 | Experimental statistical model. "
-    "Predictions are uncertain and not guaranteed."
+    "Version 5.0 | Experimental model. "
+    "Probabilities are estimates, not guarantees."
 )
